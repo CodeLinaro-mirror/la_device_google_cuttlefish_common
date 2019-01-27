@@ -68,7 +68,8 @@ DEFINE_string(cache_image, "", "Location of the cache partition image.");
 DEFINE_int32(cpus, 2, "Virtual CPU count.");
 DEFINE_string(data_image, "", "Location of the data partition image.");
 DEFINE_string(data_policy, "use_existing", "How to handle userdata partition."
-            " Either 'use_existing', 'create_if_missing', or 'always_create'.");
+            " Either 'use_existing', 'create_if_missing', 'resize_up_to', or "
+            "'always_create'.");
 DEFINE_int32(blank_data_image_mb, 0,
              "The size of the blank data image to generate, MB.");
 DEFINE_string(blank_data_image_fmt, "ext4",
@@ -196,6 +197,7 @@ namespace {
 const std::string kDataPolicyUseExisting = "use_existing";
 const std::string kDataPolicyCreateIfMissing = "create_if_missing";
 const std::string kDataPolicyAlwaysCreate = "always_create";
+const std::string kDataPolicyResizeUpTo= "resize_up_to";
 
 constexpr char kAdbModeTunnel[] = "tunnel";
 constexpr char kAdbModeUsb[] = "usb";
@@ -216,10 +218,60 @@ void RemoveFile(const std::string& file) {
   cvd::execute({"/bin/rm", "-f", file});
 }
 
+const int FSCK_ERROR_CORRECTED = 1;
+const int FSCK_ERROR_CORRECTED_REQUIRES_REBOOT = 2;
+
+bool ForceFsckImage(const char* data_image) {
+  int fsck_status = cvd::execute({"/sbin/e2fsck", "-y", "-f", data_image});
+  if (fsck_status & ~(FSCK_ERROR_CORRECTED|FSCK_ERROR_CORRECTED_REQUIRES_REBOOT)) {
+    LOG(ERROR) << "`e2fsck -y -f " << data_image << "` failed with code "
+               << fsck_status;
+    return false;
+  }
+  return true;
+}
+
+bool ResizeImage(const char* data_image, int data_image_mb) {
+  auto file_mb = cvd::FileSize(data_image) >> 20;
+  if (file_mb > data_image_mb) {
+    LOG(ERROR) << data_image << " is already " << file_mb << " MB, will not "
+               << "resize down.";
+    return false;
+  } else if (file_mb == data_image_mb) {
+    LOG(INFO) << data_image << " is already the right size";
+    return true;
+  } else {
+    off_t raw_target = static_cast<off_t>(data_image_mb) << 20;
+    int truncate_status =
+        cvd::SharedFD::Open(data_image, O_RDWR)->Truncate(raw_target);
+    if (truncate_status != 0) {
+      LOG(ERROR) << "`truncate --size=" << data_image_mb << "M "
+                  << data_image << "` failed with code " << truncate_status;
+      return false;
+    }
+    bool fsck_success = ForceFsckImage(data_image);
+    if (!fsck_success) {
+      return false;
+    }
+    int resize_status = cvd::execute({"/sbin/resize2fs", data_image});
+    if (resize_status != 0) {
+      LOG(ERROR) << "`resize2fs " << data_image << "` failed with code "
+                 << resize_status;
+      return false;
+    }
+    fsck_success = ForceFsckImage(data_image);
+    if (!fsck_success) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool ApplyDataImagePolicy(const char* data_image) {
   bool data_exists = cvd::FileHasContent(data_image);
   bool remove{};
   bool create{};
+  bool resize{};
 
   if (FLAGS_data_policy == kDataPolicyUseExisting) {
     if (!data_exists) {
@@ -233,12 +285,19 @@ bool ApplyDataImagePolicy(const char* data_image) {
     }
     create = false;
     remove = false;
+    resize = false;
   } else if (FLAGS_data_policy == kDataPolicyAlwaysCreate) {
     remove = data_exists;
     create = true;
+    resize = false;
   } else if (FLAGS_data_policy == kDataPolicyCreateIfMissing) {
     create = !data_exists;
     remove = false;
+    resize = false;
+  } else if (FLAGS_data_policy == kDataPolicyResizeUpTo) {
+    create = false;
+    remove = false;
+    resize = true;
   } else {
     LOG(ERROR) << "Invalid data_policy: " << FLAGS_data_policy;
     return false;
@@ -255,6 +314,12 @@ bool ApplyDataImagePolicy(const char* data_image) {
     }
     CreateBlankImage(
         data_image, FLAGS_blank_data_image_mb, FLAGS_blank_data_image_fmt);
+  } else if (resize) {
+    if (!data_exists) {
+      LOG(ERROR) << data_image << " does not exist, but resizing was requested";
+      return false;
+    }
+    return ResizeImage(data_image, FLAGS_blank_data_image_mb);
   } else {
     LOG(INFO) << data_image << " exists. Not creating it.";
   }
@@ -303,9 +368,9 @@ void ValidateAdbModeFlag() {
   }
 }
 
-int CreateIvServerUnixSocket(const std::string& path) {
+cvd::SharedFD CreateIvServerUnixSocket(const std::string& path) {
   return cvd::SharedFD::SocketLocalServer(path.c_str(), false, SOCK_STREAM,
-                                          0666)->UNMANAGED_Dup();
+                                          0666);
 }
 
 bool AdbConnectorEnabled() {
@@ -324,17 +389,9 @@ void LaunchUsbServerIfEnabled(const vsoc::CuttlefishConfig& config) {
                << usb_v1_server->StrError();
     std::exit(cvd::LauncherExitCodes::kUsbV1SocketError);
   }
-  int server_fd = usb_v1_server->UNMANAGED_Dup();
-  if (server_fd < 0) {
-    LOG(ERROR) << "Unable to dup USB v1 server socket file descriptor: "
-               << strerror(errno);
-    std::exit(cvd::LauncherExitCodes::kUsbV1SocketError);
-  }
-
-  cvd::subprocess({FLAGS_virtual_usb_manager_binary,
-                   "-usb_v1_fd=" + std::to_string(server_fd)});
-
-  close(server_fd);
+  cvd::Command usb_server(FLAGS_virtual_usb_manager_binary);
+  usb_server.AddParameter("-usb_v1_fd=", usb_v1_server);
+  usb_server.Start();
 }
 
 void LaunchKernelLogMonitor(const vsoc::CuttlefishConfig& config,
@@ -342,18 +399,12 @@ void LaunchKernelLogMonitor(const vsoc::CuttlefishConfig& config,
   auto log_name = config.kernel_log_socket_name();
   auto server = cvd::SharedFD::SocketLocalServer(log_name.c_str(), false,
                                                  SOCK_STREAM, 0666);
-  int server_fd = server->UNMANAGED_Dup();
-  int subscriber_fd = -1;
+  cvd::Command kernel_log_monitor(FLAGS_kernel_log_monitor_binary);
+  kernel_log_monitor.AddParameter("-log_server_fd=", server);
   if (boot_events_pipe->IsOpen()) {
-    subscriber_fd = boot_events_pipe->UNMANAGED_Dup();
+    kernel_log_monitor.AddParameter("-subscriber_fd=", boot_events_pipe);
   }
-  cvd::subprocess({FLAGS_kernel_log_monitor_binary,
-                   "-log_server_fd=" + std::to_string(server_fd),
-                   "-subscriber_fd=" + std::to_string(subscriber_fd)});
-  close(server_fd);
-  if (subscriber_fd >= 0) {
-    close(subscriber_fd);
-  }
+  kernel_log_monitor.Start();
 }
 
 void LaunchIvServer(const vsoc::CuttlefishConfig& config) {
@@ -371,30 +422,31 @@ void LaunchIvServer(const vsoc::CuttlefishConfig& config) {
       config.mempath(),
       {{vsoc::layout::screen::ScreenLayout::region_name, screen_buffers_size}});
 
-  auto qemu_channel =
-      CreateIvServerUnixSocket(config.ivshmem_qemu_socket_path());
-  auto client_channel =
-      CreateIvServerUnixSocket(config.ivshmem_client_socket_path());
-  auto qemu_socket_arg = "-qemu_socket_fd=" + std::to_string(qemu_channel);
-  auto client_socket_arg =
-      "-client_socket_fd=" + std::to_string(client_channel);
-  cvd::subprocess({FLAGS_ivserver_binary, qemu_socket_arg, client_socket_arg});
-  close(qemu_channel);
-  close(client_channel);
+
+  cvd::Command ivserver(FLAGS_ivserver_binary);
+  ivserver.AddParameter(
+      "-qemu_socket_fd=",
+      CreateIvServerUnixSocket(config.ivshmem_qemu_socket_path()));
+  ivserver.AddParameter(
+      "-client_socket_fd=",
+      CreateIvServerUnixSocket(config.ivshmem_client_socket_path()));
+  ivserver.Start();
 }
 
 void LaunchAdbConnectorIfEnabled() {
   if (AdbConnectorEnabled()) {
-    cvd::subprocess({FLAGS_adb_connector_binary,
-                     GetAdbConnectorPortArg()});
+    cvd::Command adb_connector(FLAGS_adb_connector_binary);
+    adb_connector.AddParameter(GetAdbConnectorPortArg());
+    adb_connector.Start();
   }
 }
 
 void LaunchSocketForwardProxyIfEnabled() {
   if (AdbTunnelEnabled()) {
-    cvd::subprocess({FLAGS_socket_forward_proxy_binary,
-                     GetGuestPortArg(),
-                     GetHostPortArg()});
+    cvd::Command adb_tunnel(FLAGS_socket_forward_proxy_binary);
+    adb_tunnel.AddParameter(GetGuestPortArg());
+    adb_tunnel.AddParameter(GetHostPortArg());
+    adb_tunnel.Start();
   }
 }
 
@@ -402,7 +454,9 @@ void LaunchVNCServerIfEnabled() {
   if (FLAGS_start_vnc_server) {
     // Launch the vnc server, don't wait for it to complete
     auto port_options = "-port=" + std::to_string(FLAGS_vnc_server_port);
-    cvd::subprocess({FLAGS_vnc_server_binary, port_options});
+    cvd::Command vnc_server(FLAGS_vnc_server_binary);
+    vnc_server.AddParameter(port_options);
+    vnc_server.Start();
   }
 }
 
@@ -508,6 +562,7 @@ bool InitializeCuttlefishConfiguration(
   tmp_config_obj.set_refresh_rate_hz(FLAGS_refresh_rate_hz);
   tmp_config_obj.set_gdb_flag(FLAGS_qemu_gdb);
   tmp_config_obj.set_adb_mode(FLAGS_adb_mode);
+  tmp_config_obj.set_adb_ip_and_port("127.0.0.1:" + std::to_string(GetHostPort()));
 
   tmp_config_obj.set_device_title(FLAGS_device_title);
   if (FLAGS_kernel_path.size()) {
